@@ -36,7 +36,7 @@ impl CacheIo {
                         let paddr = page.paddr()?;
                         page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
                         Some(CachedPagePin {
-                            shared: self.shared.clone(),
+                            shared: alloc::sync::Arc::clone(&self.shared),
                             page_number: number,
                             paddr,
                             backing: page.backing(),

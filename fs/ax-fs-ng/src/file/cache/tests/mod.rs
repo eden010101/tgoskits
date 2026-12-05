@@ -653,6 +653,8 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
                     }),
                 )
                 .id(),
+                #[cfg(feature = "vfs")]
+                None,
             );
             assert_eq!(shared.page_cache.lock().cap().get(), expected_pages);
             assert_eq!(provider.alloc_count(), 0);

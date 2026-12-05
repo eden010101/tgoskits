@@ -148,6 +148,13 @@ impl CachedFileShared {
         requested: Option<&[u32]>,
         protection: WritebackProtection,
     ) -> VfsResult<()> {
+        #[cfg(feature = "vfs")]
+        if self.retired.load(core::sync::atomic::Ordering::Acquire)
+            || self.unlinked.load(core::sync::atomic::Ordering::Acquire)
+            || self.is_closed_zero_link()
+        {
+            return Ok(());
+        }
         let mut round = WritebackPages::begin(self, requested)?;
         match protection {
             WritebackProtection::Required => round.protect()?,
@@ -156,6 +163,7 @@ impl CachedFileShared {
         #[cfg(feature = "vfs")]
         if self.retired.load(core::sync::atomic::Ordering::Acquire)
             || self.unlinked.load(core::sync::atomic::Ordering::Acquire)
+            || self.is_closed_zero_link()
         {
             return Ok(());
         }
