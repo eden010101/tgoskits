@@ -57,7 +57,6 @@ impl BootCpuLayout {
     }
 
     #[cfg(all(
-        feature = "x86_64-elf",
         target_arch = "x86_64",
         not(target_os = "uefi"),
         any(test, target_os = "none")

@@ -274,7 +274,7 @@ impl HandoffRecord {
         self.validate_with_map().map(|_| ())
     }
 
-    pub(super) fn validate_with_map(
+    pub(crate) fn validate_with_map(
         &self,
     ) -> Result<(&str, Option<super::memory::BootMap>), HandoffError> {
         validate_header(self.header)?;

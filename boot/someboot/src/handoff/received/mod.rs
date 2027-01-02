@@ -7,9 +7,6 @@ use crate::boot_cell::BootCell;
 #[cfg(target_arch = "loongarch64")]
 pub(crate) mod loongarch64;
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod x86_64;
-
 #[cfg(any(test, target_arch = "x86_64", target_arch = "loongarch64"))]
 mod takeover;
 
@@ -28,7 +25,7 @@ cfg_select! {
 
         /// # Safety
         /// Register once on the boot CPU before takeover or concurrent access.
-        unsafe fn register(resources: &'static [ResourceSnapshot]) {
+        pub(crate) unsafe fn register(resources: &'static [ResourceSnapshot]) {
             // SAFETY: the boot CPU owns the pending slot exclusively.
             unsafe {
                 PENDING.update(|pending| {
@@ -39,7 +36,7 @@ cfg_select! {
         }
 
         #[cfg(all(test, target_arch = "x86_64"))]
-        pub(super) fn has_pending_takeover() -> bool {
+        pub(crate) fn has_pending_takeover() -> bool {
             PENDING.is_some()
         }
 
@@ -73,7 +70,7 @@ cfg_select! {
             resources: &[ResourceSnapshot],
         ) -> TakeoverReport {
             #[cfg(target_arch = "x86_64")]
-            x86_64::protect_low_ram(map);
+            crate::arch::warm::protect_low_ram(map);
             release(map, resources)
         }
 
@@ -180,4 +177,47 @@ pub(crate) fn metadata() -> Option<ApplicationMetadata<'static>> {
         version: STORAGE.version,
         bytes: &STORAGE.bytes[..STORAGE.len],
     })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::release_boot_memory;
+    use crate::mem::{
+        MemoryCache, MemoryDescriptor, MemoryMap, MemoryMapping,
+        MemoryType::{BootReclaimable, Free, Reserved},
+    };
+
+    #[test]
+    fn takeover_preserves_low_ram() {
+        let custom = MemoryMapping::Mapped {
+            cache: MemoryCache::Normal,
+            writable: false,
+            executable: false,
+        };
+        let mut map = MemoryMap::new();
+        let region = MemoryDescriptor::new_with_range;
+        map.push(region(0..0x1000, BootReclaimable)).unwrap();
+        let mut straddling = region(0x1ff000..0x201000, BootReclaimable);
+        straddling.mapping = custom;
+        map.push(straddling).unwrap();
+        map.push(region(0x300000..0x302000, BootReclaimable))
+            .unwrap();
+
+        let mut expected_clipped = region(0x200000..0x201000, BootReclaimable);
+        expected_clipped.mapping = custom;
+        let mut clipped = map.clone();
+        crate::arch::warm::protect_low_ram(&mut clipped);
+        assert_eq!(clipped[2], expected_clipped);
+
+        assert_eq!(release_boot_memory(&mut map, &[]).count, 2);
+        assert_eq!(
+            &map[..],
+            &[
+                region(0..0x1000, Reserved),
+                region(0x1ff000..0x200000, Reserved),
+                region(0x200000..0x201000, Free),
+                region(0x300000..0x302000, Free),
+            ]
+        );
+    }
 }

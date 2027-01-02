@@ -31,7 +31,7 @@ pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, r
     clear_bss();
     let info = primary_info();
     // SAFETY: the loader supplies the identity-mapped record and firmware tables.
-    let map = unsafe { received::x86_64::receive(pointer, rsdp, &info) };
+    let map = unsafe { super::warm::receive(pointer, rsdp, &info) };
     crate::entry::prepare_primary(info, None);
     received::restore_inherited_memory_map(&map);
     enter_with_boot_state(crate::entry::direct_plan())

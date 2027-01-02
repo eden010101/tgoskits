@@ -61,12 +61,9 @@ pub mod memory_kind {
     }
 }
 
-#[cfg(any(
-    test,
-    all(feature = "x86_64-elf", target_arch = "x86_64", target_os = "none")
-))]
+#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 impl MemoryRegion {
-    pub(super) const fn new(start: u64, len: u64, kind: u32) -> Self {
+    pub(crate) const fn new(start: u64, len: u64, kind: u32) -> Self {
         Self {
             range: PhysicalRange::new(start, len),
             kind,

@@ -14,6 +14,7 @@ mod paging;
 pub(crate) mod power;
 pub(crate) mod relocate;
 pub(crate) mod trap;
+pub(crate) mod warm;
 
 use core::num::NonZeroU64;
 
