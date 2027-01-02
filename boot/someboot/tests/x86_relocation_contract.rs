@@ -89,7 +89,7 @@ fn x86_boot_entries_preserve_relocation_and_stack_alignment() {
     );
 
     verify_secondary_entry_stack(&path);
-    verify_three_runtime_load_biases(&path);
+    verify_three_runtime_load_biases(&path, &linker);
 }
 
 fn verify_secondary_entry_stack(archive: &Path) {
@@ -134,7 +134,7 @@ fn verify_secondary_entry_stack(archive: &Path) {
     panic!("the secondary trampoline must jump to the C entry:\n{body}");
 }
 
-fn verify_three_runtime_load_biases(archive: &Path) {
+fn verify_three_runtime_load_biases(archive: &Path, linker_template: &str) {
     let temp = std::env::temp_dir().join(format!(
         "someboot-x86-relocation-{}-{}",
         std::process::id(),
@@ -223,6 +223,7 @@ marker:
         "assemble relocation fixture",
     );
 
+    let note_section = extract_note_section(linker_template).replace(":text :note", ":image :note");
     let linker_script = temp.join("fixture.ld");
     fs::write(
         &linker_script,
@@ -230,12 +231,14 @@ marker:
             r#"
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(x86_64_raw_entry)
+VM_LOAD_ADDRESS = {FIXTURE_LINK_BASE:#x};
 PHDRS {{
     image PT_LOAD FLAGS(7);
+    note PT_NOTE FLAGS(4);
     dynamic PT_DYNAMIC FLAGS(6);
 }}
 SECTIONS {{
-    . = {FIXTURE_LINK_BASE:#x};
+    . = VM_LOAD_ADDRESS;
     .head.text : {{
         *(.head.text.000.header)
         *(.head.text.100.raw_entry)
@@ -243,6 +246,7 @@ SECTIONS {{
     .text : {{ *(.text.fixture) }} :image
     .rodata : {{ *(.rodata*) }} :image
     .data : {{ *(.data.fixture) *(.got .got.*) }} :image
+    {note_section}
     .dynamic : {{ *(.dynamic) }} :image :dynamic
     .rela.dyn : {{
         __rela_dyn_begin = .;
@@ -294,9 +298,44 @@ SECTIONS {{
         "fixture must exercise a real ELF relative relocation:\n{relocations}"
     );
 
+    let notes = run_output(
+        Command::new("readelf").args(["-nW"]).arg(&fixture),
+        "read fixture ELF notes",
+    );
+    assert!(
+        notes.contains("Someboot") && notes.contains("0x53544b58"),
+        "linked fixture must emit the Someboot warm-entry note from link.ld:\n{notes}"
+    );
+
     let image = fs::read(&fixture).expect("linked relocation fixture must be readable");
     let elf = ElfImage::parse(&image);
     let warm_vaddr = symbol_address(&fixture, "x86_64_warm_entry");
+    let version_script = temp.join("local.ver");
+    fs::write(&version_script, "{ local: *; };\n").expect("version script must be written");
+    let dyn_fixture = temp.join("warm-probe-fixture.elf");
+    run_checked(
+        Command::new("ld")
+            .args([
+                "-shared",
+                "-Bsymbolic",
+                "--no-dynamic-linker",
+                "--gc-sections",
+                "-z",
+                "norelro",
+            ])
+            .arg("--version-script")
+            .arg(&version_script)
+            .arg("-T")
+            .arg(&linker_script)
+            .arg(&fixture_object)
+            .arg(&stub_object)
+            .arg("-o")
+            .arg(&dyn_fixture),
+        "link ET_DYN warm probe fixture",
+    );
+    let dyn_image = fs::read(&dyn_fixture).expect("linked ET_DYN warm fixture must be readable");
+    let dyn_warm_vaddr = symbol_address(&dyn_fixture, "x86_64_warm_entry");
+    verify_linked_warm_note_probe(&dyn_image, dyn_warm_vaddr as u64);
     let mut mappings = Vec::new();
     for _ in 0..6 {
         mappings.push(elf.load(&image, MappingPermissions::ReadWriteExecute));
@@ -429,4 +468,45 @@ fn function_body<'source>(source: &'source str, signature: &str) -> &'source str
         }
     }
     panic!("unterminated function body for {signature:?}")
+}
+
+fn extract_note_section(linker_template: &str) -> String {
+    let start = linker_template
+        .find(".note.someboot")
+        .expect("x86 link.ld must define .note.someboot");
+    let end = linker_template[start..]
+        .find(":text :note")
+        .map(|offset| start + offset + ":text :note".len())
+        .expect(".note.someboot must map to :text :note");
+    linker_template[start..end].to_owned()
+}
+
+fn verify_linked_warm_note_probe(image: &[u8], warm_vaddr: u64) {
+    use someboot::kernel_image::{Architecture, ImageError, InvalidImage, LINK_BASE, probe_layout};
+
+    let expected_offset = warm_vaddr
+        .checked_sub(LINK_BASE)
+        .expect("warm entry must lie at or above LINK_BASE");
+    #[cfg(feature = "x86_64-elf")]
+    {
+        const PHYS: u64 = 0x00a0_0000;
+        let generic = probe_layout(&image, Architecture::X86_64).err();
+        assert!(
+            matches!(generic, Some(ImageError::Invalid(InvalidImage::Note))),
+            "expected InvalidImage::Note, got {generic:?}"
+        );
+        let (_, placement) = someboot::kernel_image::probe_x86_acpi(&image)
+            .expect("probe_x86_acpi must accept the real link.ld Someboot note")
+            .prepare(|span, _| Ok((PHYS, vec![0; span as usize])))
+            .expect("linked x86_64 fixture must validate for warm placement");
+        assert_eq!(placement.entry, PHYS + expected_offset);
+    }
+    #[cfg(not(feature = "x86_64-elf"))]
+    {
+        let _ = expected_offset;
+        assert!(matches!(
+            probe_layout(&image, Architecture::X86_64),
+            Err(ImageError::Invalid(InvalidImage::UnsupportedArchitecture))
+        ));
+    }
 }
