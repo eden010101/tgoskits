@@ -1,12 +1,13 @@
 //! Post-EBS x86_64 handoff under the loader's identity mapping.
 
+use super::{WarmPolicyError, check_warm_policy, has_transition_storage};
 use crate::{
     acpi, boot_payload,
     boot_resources::PhysicalRange,
     cmdline, entry,
     handoff::{
         memory::BootMap,
-        protocol::{FirmwareDisplay, HandoffRecord, memory_kind},
+        protocol::{HandoffRecord, memory_kind},
         received,
     },
 };
@@ -50,18 +51,13 @@ pub(super) unsafe fn validate<'a>(
     if !record.boot_services_exited() {
         return Err("boot services have not exited");
     }
-    if record.resource_count != 0 {
-        return Err("boot resources are unsupported");
-    }
-    if record.display != FirmwareDisplay::default() {
-        return Err("inherited display is unsupported");
-    }
+    check_warm_policy(record).map_err(WarmPolicyError::reason)?;
     if record.image.start != image.start as u64 || record.image.end() != Some(image.end as u64) {
         return Err("target image range mismatch");
     }
     let map = map.ok_or("invalid receiver memory map")?;
     let storage = PhysicalRange::new(pointer as u64, size_of::<HandoffRecord>() as u64);
-    if !record.transition_storage(&map, storage) {
+    if !has_transition_storage(record, &map, storage) {
         return Err("record is not protected through takeover");
     }
     let reserved = |addr: usize, len: usize| {

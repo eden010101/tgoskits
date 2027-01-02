@@ -1,6 +1,9 @@
 use super::{
     X86WarmHandoff,
-    q35::{INVALID, append_previous, has_early_boot_free_space},
+    q35::{
+        BootEnvironment, INVALID, Q35Layout, WarmImage, append_previous, build_record,
+        check_boot_memory, prepare as prepare_q35, validate_environment,
+    },
     receive::{self, validate},
 };
 use crate::{
@@ -77,6 +80,70 @@ fn warm_transfer_checks_all_live_ranges_before_commit() {
     // KIMAGE also projects to RECLAIMABLE but is not a transition lease.
     record.memory_map[1].kind = memory_kind::KIMAGE;
     assert!(check(&record, 0x1000, 0x9000, 0x20000, 0x40150).is_err());
+}
+
+#[test]
+fn q35_layout_rejects_out_of_bounds_misaligned_and_overlapping_ranges() {
+    let valid = WarmImage {
+        bank: PhysicalRange::new(0x80_0000, 0x21_0000),
+        image: PhysicalRange::new(0xa0_0000, 0x4000),
+        archive: PhysicalRange::new(0xa0_4000, 0x1001),
+        entry: 0xa0_0100,
+        cmdline: "",
+    };
+    let layout = Q35Layout::new(&valid).unwrap();
+    assert_eq!(layout.record.start, 0x81_0000);
+    assert_eq!(layout.stack, PhysicalRange::new(0x90_0000, 0x10_0000));
+
+    for bad in [
+        // Bank crosses 2 GiB limit or overflows.
+        WarmImage {
+            bank: PhysicalRange::new(0x7fe0_0000, 0x21_0000),
+            image: PhysicalRange::new(0x8000_0000, 0x4000),
+            archive: PhysicalRange::default(),
+            entry: 0x8000_0100,
+            cmdline: "",
+        },
+        // Bank start is not 2 MiB aligned.
+        WarmImage {
+            bank: PhysicalRange::new(0x80_1000, 0x21_0000),
+            image: PhysicalRange::new(0xa0_1000, 0x4000),
+            archive: PhysicalRange::default(),
+            entry: 0xa0_1100,
+            cmdline: "",
+        },
+        // Bank is too small for the 2 MiB transition prefix.
+        WarmImage {
+            bank: PhysicalRange::new(0x80_0000, 0x1f_0000),
+            image: PhysicalRange::new(0xa0_0000, 0x4000),
+            archive: PhysicalRange::default(),
+            entry: 0xa0_0100,
+            cmdline: "",
+        },
+        // Image does not start at bank + 2 MiB.
+        WarmImage {
+            image: PhysicalRange::new(0xa0_1000, 0x4000),
+            archive: PhysicalRange::default(),
+            ..valid
+        },
+        // Archive overlaps image.
+        WarmImage {
+            archive: PhysicalRange::new(0xa0_3000, 0x1000),
+            ..valid
+        },
+        // Page-aligned archive overflows the bank end.
+        WarmImage {
+            archive: PhysicalRange::new(0xa0_f000, 0x1001),
+            ..valid
+        },
+        // Archive length overflows page rounding.
+        WarmImage {
+            archive: PhysicalRange::new(0xa0_4000, u64::MAX),
+            ..valid
+        },
+    ] {
+        assert_eq!(Q35Layout::new(&bad).err(), Some(INVALID));
+    }
 }
 
 #[test]
@@ -180,35 +247,45 @@ fn q35_empty_cmdline_clears_builtin_fallback() {
     ];
     descriptors.sort_unstable_by_key(|desc| desc.physical_start);
 
-    let bank = PhysicalRange::new(0x80_0000, 0x21_0000);
-    let caller = PhysicalRange::new(0x20_0000, 0x10_0000);
-    let image = PhysicalRange::new(0xa0_0000, 0xb000);
-    let archive = PhysicalRange::default();
-    let entry = 0xa0_0100;
+    let image = WarmImage {
+        bank: PhysicalRange::new(0x80_0000, 0x21_0000),
+        image: PhysicalRange::new(0xa0_0000, 0xb000),
+        archive: PhysicalRange::default(),
+        entry: 0xa0_0100,
+        cmdline: expected,
+    };
+    let env = BootEnvironment {
+        caller: PhysicalRange::new(0x20_0000, 0x10_0000),
+        rsdp,
+        cpu_count: 1,
+        memory: &descriptors,
+    };
     record.set_cmdline("stale=1").unwrap();
-    let (_plan, _) = X86WarmHandoff::prepare_q35_map(
-        &mut record,
-        bank,
-        image,
-        archive,
-        expected,
-        entry,
-        (caller, rsdp as u64, &descriptors),
+    validate_environment(&env).unwrap();
+    let layout = Q35Layout::new(&image).unwrap();
+    build_record(&mut record, &image, &env, &layout).unwrap();
+    let (_plan, map) = X86WarmHandoff::prepare_with_map(
+        &record,
+        layout.record.start,
+        env.rsdp as u64,
+        layout.stack,
+        image.entry,
     )
     .unwrap();
+    check_boot_memory(&map).unwrap();
     assert_eq!(record.cmdline(), Ok(expected));
     assert!(!cmdline::has_handoff_cmdline());
     assert!(!received::has_pending_takeover());
 
     let info = crate::entry::PrimaryCpuInitInfo {
-        kernel_start: PhysAddr::from_usize(image.start as usize),
-        kernel_end: PhysAddr::from_usize(image.end().unwrap() as usize),
-        kernel_start_link: VirtAddr::from_usize(image.start as usize),
+        kernel_start: PhysAddr::from_usize(image.image.start as usize),
+        kernel_end: PhysAddr::from_usize(image.image.end().unwrap() as usize),
+        kernel_start_link: VirtAddr::from_usize(image.image.start as usize),
     };
     // SAFETY: The isolated child publishes once while the initialized record
     // and ACPI tables remain readable and immutable at their reserved addresses.
     let map = unsafe { receive::receive(&record, rsdp, &info) };
-    assert!(has_early_boot_free_space(&map));
+    check_boot_memory(&map).unwrap();
     assert!(cmdline::has_handoff_cmdline());
     assert_eq!(cmdline::cmdline(), Some(expected));
     assert!(received::has_pending_takeover());
@@ -217,6 +294,16 @@ fn q35_empty_cmdline_clears_builtin_fallback() {
 #[test]
 fn q35_requires_one_contiguous_early_free_gap_inside_bank() {
     use memory_kind::{FREE, RECLAIMABLE};
+
+    const RSDP_PA: usize = 0x1000;
+    const XSDT_PA: usize = 0x2000;
+    const APIC_PA: usize = 0x3000;
+
+    let mut apic = [0u8; 44];
+    apic[..4].copy_from_slice(b"APIC");
+    apic[4..8].copy_from_slice(&44u32.to_le_bytes());
+    let (mut rsdp, mut xsdt) = ([0u8; 36], [0u8; 44]);
+    acpi::init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, XSDT_PA as u64, APIC_PA as u64);
 
     let bank = PhysicalRange::new(0x80_0000, 0x21_0000);
     let caller = PhysicalRange::new(0x20_0000, 0x10_0000);
@@ -228,15 +315,30 @@ fn q35_requires_one_contiguous_early_free_gap_inside_bank() {
     ];
     let plan = |image_len, archive| {
         let mut record = HandoffRecord::empty();
-        X86WarmHandoff::prepare_q35_map(
-            &mut record,
+        let image = WarmImage {
             bank,
-            PhysicalRange::new(0xa0_0000, image_len),
+            image: PhysicalRange::new(0xa0_0000, image_len),
             archive,
-            "console=ttyS0",
-            0xa0_0100,
-            (caller, 0x9000, &entries),
-        )
+            entry: 0xa0_0100,
+            cmdline: "console=ttyS0",
+        };
+        let env = BootEnvironment {
+            caller,
+            rsdp: RSDP_PA,
+            cpu_count: 1,
+            memory: &entries,
+        };
+        // SAFETY: synthetic low addresses map to live stack tables for validation.
+        let handoff = unsafe {
+            prepare_q35(&mut record, image, env, |addr| match addr {
+                RSDP_PA => rsdp.as_ptr().cast_mut(),
+                XSDT_PA => xsdt.as_ptr().cast_mut(),
+                APIC_PA => apic.as_ptr().cast_mut(),
+                _ => core::ptr::null_mut(),
+            })
+        }?;
+        let (_, map) = record.validate_with_map()?;
+        Ok::<_, HandoffError>((handoff, map.unwrap()))
     };
     for (image_len, archive) in [
         (0x1_0000, PhysicalRange::default()),
@@ -251,10 +353,10 @@ fn q35_requires_one_contiguous_early_free_gap_inside_bank() {
         MemoryRegion::new(0x40_3000, 0x2000, FREE),
     ])
     .unwrap();
-    assert!(!has_early_boot_free_space(&split));
+    assert_eq!(check_boot_memory(&split), Err(INVALID));
 
     let (_, map) = plan(0xb000, PhysicalRange::new(0xa0_e000, 0x1001)).unwrap();
-    assert!(has_early_boot_free_space(&map));
+    assert!(check_boot_memory(&map).is_ok());
     let mut free = map.regions[..map.len]
         .iter()
         .filter(|r| r.kind == FREE)
@@ -324,7 +426,7 @@ fn q35_retained_rejects_fadt_indirect_tables_in_bank_or_reclaimable() {
         region(DSDT_HIGH..DSDT_HIGH + 0x1000, MemoryType::Reserved),
     ];
     let bank = PhysicalRange::new(BANK_START, 0x20_8000);
-    let image = PhysicalRange::new(BANK_START + 0x20_0000, 0x1000);
+    let image_range = PhysicalRange::new(BANK_START + 0x20_0000, 0x1000);
     let caller = PhysicalRange::new(0x40_0000, 0x40_0000);
 
     let check_with_cpus = |cpu_count: usize, dsdt_pa: usize, facs_pa: usize| {
@@ -334,35 +436,40 @@ fn q35_retained_rejects_fadt_indirect_tables_in_bank_or_reclaimable() {
         acpi::init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, XSDT_PA as u64, FADT_PA as u64);
         let touched_denied = core::cell::Cell::new(false);
         let mut record = HandoffRecord::empty();
+        let image = WarmImage {
+            bank,
+            image: image_range,
+            archive: PhysicalRange::default(),
+            entry: image_range.start + 0x100,
+            cmdline: "kexec",
+        };
+        let env = BootEnvironment {
+            caller,
+            rsdp: RSDP_PA,
+            cpu_count,
+            memory: &descriptors,
+        };
         // SAFETY: synthetic physical addresses resolve to live stack fixtures;
         // bank and >= 2 GiB addresses are rejected before `to_virt` is called.
         let ok = unsafe {
-            X86WarmHandoff::prepare_q35_with(
-                &mut record,
-                bank,
-                (image, PhysicalRange::default()),
-                "kexec",
-                image.start + 0x100,
-                (caller, RSDP_PA, cpu_count, &descriptors),
-                |addr| match addr {
-                    RSDP_PA => rsdp.as_ptr().cast_mut(),
-                    XSDT_PA => xsdt.as_ptr().cast_mut(),
-                    FADT_PA => fadt.as_ptr().cast_mut(),
-                    a if a == dsdt_pa => {
-                        if matches!(a, DSDT_BANK | DSDT_HIGH) {
-                            touched_denied.set(true);
-                        }
-                        dsdt.as_ptr().cast_mut()
+            prepare_q35(&mut record, image, env, |addr| match addr {
+                RSDP_PA => rsdp.as_ptr().cast_mut(),
+                XSDT_PA => xsdt.as_ptr().cast_mut(),
+                FADT_PA => fadt.as_ptr().cast_mut(),
+                a if a == dsdt_pa => {
+                    if matches!(a, DSDT_BANK | DSDT_HIGH) {
+                        touched_denied.set(true);
                     }
-                    a if a == facs_pa => {
-                        if a == FACS_BANK {
-                            touched_denied.set(true);
-                        }
-                        facs.as_ptr().cast_mut()
+                    dsdt.as_ptr().cast_mut()
+                }
+                a if a == facs_pa => {
+                    if a == FACS_BANK {
+                        touched_denied.set(true);
                     }
-                    _ => core::ptr::null_mut(),
-                },
-            )
+                    facs.as_ptr().cast_mut()
+                }
+                _ => core::ptr::null_mut(),
+            })
         };
         (ok.is_ok(), touched_denied.get())
     };
