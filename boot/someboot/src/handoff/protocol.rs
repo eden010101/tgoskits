@@ -162,11 +162,7 @@ impl HandoffRecord {
             metadata_len: 0,
             metadata_bytes: [0; MAX_METADATA],
             memory_map_len: 0,
-            memory_map: [MemoryRegion {
-                range: PhysicalRange::new(0, 0),
-                kind: memory_kind::FREE,
-                reserved: 0,
-            }; MAX_REGIONS],
+            memory_map: [MemoryRegion::new(0, 0, memory_kind::FREE); MAX_REGIONS],
         }
     }
     /// Describes a firmware-owned invocation. Resources are still managed by
@@ -358,34 +354,28 @@ impl HandoffRecord {
         if self.display != FirmwareDisplay::default() {
             let range = PhysicalRange::new(self.display.base, self.display.length);
             if self.display.layout().is_none()
-                || !regions.iter().any(|r| {
-                    matches!(r.kind, memory_kind::RESERVED | memory_kind::MMIO)
-                        && r.range.contains(range)
-                })
+                || !(receiver.contains_kind(range.start, range.len, memory_kind::RESERVED)
+                    || receiver.contains_kind(range.start, range.len, memory_kind::MMIO))
             {
                 return Err(HandoffError::InvalidProtocol);
             }
         }
         // The caller can execute inside an arena, but only BootData may back
         // a transferred allocation, including padding reclaimed with an archive.
-        for (range, live) in resources
-            .iter()
-            .map(|r| (r.range, false))
-            .chain(allocations.iter().map(|a| (a.range, true)))
-        {
-            let mut cursor = range.start;
-            let end = range.end().unwrap();
-            while cursor < end {
-                let region = regions
-                    .iter()
-                    .find(|r| r.range.start <= cursor && cursor < r.range.end().unwrap())
-                    .ok_or(HandoffError::InvalidProtocol)?;
-                match region.kind {
-                    memory_kind::BOOT_DATA => {}
-                    memory_kind::KIMAGE | memory_kind::RECLAIMABLE if !live => {}
-                    _ => return Err(HandoffError::InvalidProtocol),
-                }
-                cursor = end.min(region.range.end().unwrap());
+        for resource in resources {
+            if !super::memory::slice_covers_where(regions, resource.range, |kind| {
+                matches!(
+                    kind,
+                    memory_kind::BOOT_DATA | memory_kind::KIMAGE | memory_kind::RECLAIMABLE
+                )
+            }) {
+                return Err(HandoffError::InvalidProtocol);
+            }
+        }
+        for allocation in allocations {
+            if !super::memory::slice_covers_kind(regions, allocation.range, memory_kind::BOOT_DATA)
+            {
+                return Err(HandoffError::InvalidProtocol);
             }
         }
         if !regions

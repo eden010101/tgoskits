@@ -61,7 +61,6 @@ pub mod memory_kind {
     }
 }
 
-#[cfg(any(test, all(target_arch = "x86_64", target_os = "none")))]
 impl MemoryRegion {
     pub(crate) const fn new(start: u64, len: u64, kind: u32) -> Self {
         Self {
@@ -72,8 +71,13 @@ impl MemoryRegion {
     }
 }
 
-#[cfg(any(test, all(target_arch = "x86_64", not(target_os = "uefi"))))]
-pub(crate) fn slice_covers_kind(regions: &[MemoryRegion], range: PhysicalRange, kind: u32) -> bool {
+/// Checks whether raw, possibly unsorted `regions` contiguously cover `range`
+/// using entries accepted by `allowed`.
+pub(crate) fn slice_covers_where(
+    regions: &[MemoryRegion],
+    range: PhysicalRange,
+    allowed: impl Fn(u32) -> bool,
+) -> bool {
     let Some(end) = range.end() else {
         return false;
     };
@@ -82,13 +86,19 @@ pub(crate) fn slice_covers_kind(regions: &[MemoryRegion], range: PhysicalRange, 
     while cursor < end {
         let Some(next) = regions.iter().find_map(|r| {
             let limit = r.range.end()?;
-            (r.kind == kind && r.range.start <= cursor && cursor < limit).then_some(limit)
+            (allowed(r.kind) && r.range.start <= cursor && cursor < limit).then_some(limit)
         }) else {
             return false;
         };
         cursor = next;
     }
     range.len != 0
+}
+
+/// Checks whether raw, possibly unsorted `regions` contiguously cover `range`
+/// with entries of `kind`, spanning adjacent same-kind descriptors.
+pub(crate) fn slice_covers_kind(regions: &[MemoryRegion], range: PhysicalRange, kind: u32) -> bool {
+    slice_covers_where(regions, range, |entry_kind| entry_kind == kind)
 }
 
 #[derive(Clone)]
@@ -99,11 +109,7 @@ pub(crate) struct BootMap<const N: usize = MAX_REGIONS> {
 impl<const N: usize> BootMap<N> {
     pub const fn new() -> Self {
         Self {
-            regions: [MemoryRegion {
-                range: PhysicalRange::new(0, 0),
-                kind: FREE,
-                reserved: 0,
-            }; N],
+            regions: [MemoryRegion::new(0, 0, FREE); N],
             len: 0,
         }
     }
@@ -138,8 +144,7 @@ impl<const N: usize> BootMap<N> {
         }
         Ok(map)
     }
-    /// Checks contiguous coverage on a coalesced map, including physical zero.
-    #[cfg(any(test, all(target_arch = "x86_64", efi, not(target_os = "uefi"))))]
+    /// Checks single-entry coverage on a coalesced map, including physical zero.
     pub(crate) fn contains_kind(&self, start: u64, len: u64, kind: u32) -> bool {
         let Some(end) = start.checked_add(len) else {
             return false;
@@ -224,11 +229,7 @@ impl<const N: usize> BootMap<N> {
                 range: PhysicalRange::new(a, lo - a),
                 ..*region
             })?;
-            next.push(MemoryRegion {
-                range: PhysicalRange::new(lo, hi - lo),
-                kind,
-                reserved: 0,
-            })?;
+            next.push(MemoryRegion::new(lo, hi - lo, kind))?;
             next.push(MemoryRegion {
                 range: PhysicalRange::new(hi, b - hi),
                 ..*region
@@ -317,6 +318,14 @@ mod tests {
             );
             assert_eq!(map.contains_kind(start, len, kind), expected);
         }
+
+        // Before coalescing, adjacent same-kind regions are separate entries:
+        // raw slice coverage spans them, whereas BootMap::contains_kind queries
+        // single entries and expects a coalesced map.
+        let mut uncoalesced = BootMap::<8>::from_regions(&record.memory_map[..5]).unwrap();
+        assert!(!uncoalesced.contains_kind(0, 0x2000, RESERVED));
+        uncoalesced.coalesce();
+        assert!(uncoalesced.contains_kind(0, 0x2000, RESERVED));
     }
 
     #[test]

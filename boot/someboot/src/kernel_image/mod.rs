@@ -12,10 +12,12 @@ use alloc::vec::Vec;
 
 mod probe;
 mod rela;
-
 #[cfg(feature = "x86_64-elf")]
-pub use probe::probe_x86_acpi;
+mod x86_64;
+
 pub use probe::{Probe, probe_layout};
+#[cfg(feature = "x86_64-elf")]
+pub use x86_64::probe_x86_acpi;
 
 /// Link base of a high-half receiver, not the loader.
 /// A low-linked loader must not accept a relocated identity-mapped target.

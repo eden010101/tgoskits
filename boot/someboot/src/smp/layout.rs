@@ -27,18 +27,40 @@ struct LayoutInfo {
     allocation_layout: Layout,
 }
 
-fn layout_info(cpu_count: usize) -> Result<LayoutInfo, PerCpuLayoutError> {
-    calculate_layout(
-        cpu_count,
-        LayoutRequirements {
-            data_size: cpu_area_template_size()?,
+impl LayoutRequirements {
+    fn with_metadata(
+        data_size: usize,
+        stack_size: usize,
+        page_alignment: usize,
+        region_alignment: usize,
+    ) -> Self {
+        Self {
+            data_size,
             metadata_size: size_of::<PerCpuMeta>(),
             metadata_alignment: meta_align(),
-            stack_size: stack_size(),
-            page_alignment: crate::mem::page_size(),
-            region_alignment: cpu_area_region_alignment()?,
-        },
-    )
+            stack_size,
+            page_alignment,
+            region_alignment,
+        }
+    }
+
+    fn current_kernel() -> Result<Self, PerCpuLayoutError> {
+        Ok(Self::with_metadata(
+            cpu_area_template_size()?,
+            stack_size(),
+            crate::mem::page_size(),
+            cpu_area_region_alignment()?,
+        ))
+    }
+
+    fn minimum() -> Self {
+        let page = crate::consts::PAGE_SIZE;
+        Self::with_metadata(1, size_of::<usize>(), page, page.max(meta_align()))
+    }
+}
+
+fn layout_info(cpu_count: usize) -> Result<LayoutInfo, PerCpuLayoutError> {
+    calculate_layout(cpu_count, LayoutRequirements::current_kernel()?)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,25 +78,11 @@ impl BootCpuLayout {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(target_os = "uefi"),
-        any(test, target_os = "none")
-    ))]
+    /// Lower bound for one CPU's area, metadata, and stack; actual target
+    /// kernels require space for their own template, boot stack, and page tables.
     pub(crate) fn minimum_single_cpu() -> Self {
-        let page = crate::consts::PAGE_SIZE;
-        let info = calculate_layout(
-            1,
-            LayoutRequirements {
-                data_size: 1,
-                metadata_size: size_of::<PerCpuMeta>(),
-                metadata_alignment: meta_align(),
-                stack_size: size_of::<usize>(),
-                page_alignment: page,
-                region_alignment: page.max(meta_align()),
-            },
-        )
-        .expect("minimum single-CPU layout must be valid");
+        let info = calculate_layout(1, LayoutRequirements::minimum())
+            .expect("minimum single-CPU layout must be valid");
         Self {
             layout: info.allocation_layout,
             count: 1,
@@ -82,10 +90,10 @@ impl BootCpuLayout {
     }
 
     fn from_count(count: usize) -> Result<Self, PerCpuLayoutError> {
-        Ok(Self {
-            layout: layout_info(count)?.allocation_layout,
-            count,
-        })
+        let layout = layout_info(count)?.allocation_layout;
+        let minimum = Self::minimum_single_cpu().layout;
+        debug_assert!(layout.size() >= minimum.size() && layout.align() >= minimum.align());
+        Ok(Self { layout, count })
     }
 }
 
@@ -233,5 +241,14 @@ mod tests {
         assert_eq!(layout.area_stride, 8192);
         assert_eq!(layout.allocation_layout.size(), 4 * 8192);
         assert_eq!(layout.allocation_layout.align(), 4096);
+    }
+
+    #[test]
+    fn minimum_single_cpu_layout_bounds_ordinary_single_cpu_layout() {
+        let min = BootCpuLayout::minimum_single_cpu();
+        let ordinary = calculate_layout(1, TEST_REQUIREMENTS).unwrap();
+        assert_eq!(min.count, 1);
+        assert!(min.layout.size() <= ordinary.allocation_layout.size());
+        assert!(min.layout.align() <= ordinary.allocation_layout.align());
     }
 }

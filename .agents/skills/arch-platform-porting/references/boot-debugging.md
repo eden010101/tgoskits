@@ -7,7 +7,7 @@ AArch64 和 RISC-V64 的热入口由 `Someboot` ELF note 声明。核对热入�
 
 someboot 的最终 ELF 导出 `x86_64_warm_entry` 符号。可信加载器须已验证重定位和映射，并在单核、关闭本地中断、恒等映射和 SysV `RSP % 16 == 8` 条件下进入。
 `arch/x86_64/head.rs` 的冷、热入口共用重定位循环，进入 Rust 前清除 DF。热入口保留 RDI 和 RSI。
-`arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`handoff/received/x86_64.rs` 校验并发布接收状态，`handoff/received/takeover.rs` 恢复内存图并在接管时回收旧页。
+`arch/x86_64/entry.rs` 负责 CPU 初始化和启动编排，`arch/x86_64/warm/receive.rs` 校验并发布接收状态，`handoff/received/{mod.rs,takeover.rs}` 结合各架构声明的 `BOOT_RECLAIM_EXCLUSIONS` 恢复内存图并在接管时回收旧页。
 x86_64 和 LoongArch 恢复继承内存图时，先校验镜像边界，再将当前内核实际占用的页登记为 `KImage`，保留分配区两端的填充页。启动布局检查要求镜像范围完整覆盖。
 RDI 为有效 post-EBS v5、`resource_count=0` 且未携带继承显示帧缓冲的 `HandoffRecord`，RSI 为 ACPI 2 RSDP 物理地址。
 全部 ACPI 表（含 XSDT 直接子表及 FADT 指向的 DSDT/FACS）必须位于 RESERVED 区域；记录和过渡栈还可使用原始记录中显式标记为 RECLAIMABLE 的区间，接管前不可分配。空或无效记录直接拒绝，不退回冷启动。
@@ -1608,4 +1608,4 @@ DT 从 `/chosen` 获取 simple-framebuffer。核对最终候选内存图、no-ma
 ### 本地 x86_64 单核发送端与 ELF 探测（实验）
 
 热入口 note 末字段 `0x80000005` 仅供 `probe_x86_acpi` 识别本地 v5 + ACPI 2 RSDP 接收端，与正式 ABI `1` 隔离。
-Q35 发送端保留固件运行时区的 `Device`/`Normal` 缓存分类，将旧可交接 RAM 标为待回收，仅开放独占目标区的空闲页供早期分配，并在停运前校验各对象对齐分离与目标区内满足单核早期分配下界的单段连续空闲页（目标实际 per-CPU 模板、启动栈与页表余量由调用方保证）。
+Q35 发送端位于 `arch/x86_64/warm/q35.rs`（`X86WarmHandoff` 经 `handoff::X86WarmHandoff` 兼容导出），保留固件运行时区的 `Device`/`Normal` 缓存分类，将旧可交接 RAM 标为待回收，仅开放独占目标区的空闲页供早期分配，并在停运前校验各对象对齐分离与目标区内满足单核早期分配下界的单段连续空闲页（目标实际 per-CPU 模板、启动栈与页表余量由调用方保证）。

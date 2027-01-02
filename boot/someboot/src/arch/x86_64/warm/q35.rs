@@ -372,5 +372,6 @@ unsafe fn validate_acpi(
             && map.contains_kind(range.start, range.len, memory_kind::RESERVED)
     };
     // SAFETY: caller guarantees `to_virt` maps every retained firmware range.
-    unsafe { crate::acpi::validate_warm_acpi_with(rsdp, retained, to_virt) }.ok_or(INVALID)
+    unsafe { crate::acpi::validate::validate_tables_with(rsdp, true, retained, to_virt) }
+        .ok_or(INVALID)
 }

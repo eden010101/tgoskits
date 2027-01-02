@@ -46,6 +46,8 @@ static mut BOOT_TLS: BootTls = BootTls {
 #[cfg(efi)]
 pub(crate) const SUPPORTS_UNCACHED_RAM: bool = false;
 
+pub(crate) const BOOT_RECLAIM_EXCLUSIONS: &[core::ops::Range<usize>] = &[];
+
 pub struct Arch;
 
 impl ArchTrait for Arch {

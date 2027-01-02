@@ -67,7 +67,8 @@ pub(super) unsafe fn validate<'a>(
             && map.contains_kind(range.start, range.len, memory_kind::RESERVED)
     };
     // SAFETY: the loader retains the reserved firmware pages.
-    unsafe { acpi::validate_warm_acpi(rsdp, reserved) }.ok_or("invalid ACPI 2.0 RSDP or XSDT")?;
+    unsafe { acpi::validate::validate_tables_with(rsdp, true, reserved, crate::mem::phys_to_virt) }
+        .ok_or("invalid ACPI 2.0 RSDP or XSDT")?;
     Ok(Validated {
         record,
         map,
@@ -90,20 +91,5 @@ unsafe fn publish(validated: &Validated<'_>) {
     if record.archive.len != 0 {
         let end = record.archive.end().expect("validated archive range");
         boot_payload::stage_uefi(record.archive.start as usize, end as usize);
-    }
-}
-
-pub(crate) fn protect_low_ram(map: &mut crate::mem::MemoryMap) {
-    use crate::mem::{MemoryDescriptor, MemoryType};
-
-    let original = map.len();
-    crate::mem::clip_memory_type(
-        map,
-        MemoryType::BootReclaimable,
-        MemoryDescriptor::new_with_range(0..crate::arch::LOW_RAM.end, MemoryType::Reserved),
-    )
-    .expect("no room to split low RAM");
-    if map.len() != original {
-        map.sort_unstable_by_key(|r| r.physical_start);
     }
 }

@@ -8,8 +8,6 @@ pub(super) mod receive;
 mod tests;
 
 #[cfg(any(efi, test))]
-pub(crate) use receive::protect_low_ram;
-#[cfg(any(efi, test))]
 pub(super) use receive::receive;
 
 use crate::{

@@ -401,11 +401,18 @@ impl BootPlatform {
         }
     }
 
-    fn reserve(&self, _map: &mut MemoryMap, _excluded: &NoMapRegions) -> Result<(), NoMapError> {
+    fn reserve(&self, map: &mut MemoryMap, _excluded: &NoMapRegions) -> Result<(), NoMapError> {
         #[cfg(target_arch = "x86_64")]
-        crate::arch::reserve_fixed_resources(_map, _excluded, self.lapic, self.cpus.count)?;
+        crate::arch::reserve_fixed_resources(map, _excluded, self.lapic, self.cpus.count)?;
         #[cfg(target_arch = "loongarch64")]
-        crate::arch::reserve_fixed_resources(_map, &self.inputs)?;
+        crate::arch::reserve_fixed_resources(map, &self.inputs)?;
+        if let Some(range) = self.fixed_ram() {
+            clip_memory_type(
+                map,
+                MemoryType::Free,
+                MemoryDescriptor::new_with_range(range, MemoryType::Reserved),
+            )?;
+        }
         Ok(())
     }
 }
@@ -455,13 +462,15 @@ pub(crate) fn reserve_platform_region(
 
 /// Clips intervals matching `source` to `region`, preserving remaining
 /// fragments with their original attributes.
-#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
 pub(crate) fn clip_memory_type(
     map: &mut MemoryMap,
     source: MemoryType,
     region: MemoryDescriptor,
 ) -> Result<(), NoMapError> {
     let range = region.range();
+    if range.is_empty() {
+        return Ok(());
+    }
     let mut needed = 0usize;
     for entry in map.iter() {
         if entry.memory_type == source && overlaps(&entry.range(), &range) {
@@ -1355,7 +1364,6 @@ mod tests {
         reserve_kimage(&mut map, &mapping).unwrap();
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
     #[test]
     fn clip_memory_type_is_atomic_on_capacity_overflow() {
         let mut map = MemoryMap::new();
@@ -1384,5 +1392,52 @@ mod tests {
             Err(NoMapError::Capacity)
         );
         assert_eq!(&map[..], &snapshot[..]);
+
+        // An empty clip range leaves the map untouched even when inside a matching entry.
+        assert_eq!(
+            clip_memory_type(
+                &mut map,
+                MemoryType::Free,
+                MemoryDescriptor::new_with_range(0x2000..0x2000, MemoryType::Reserved),
+            ),
+            Ok(())
+        );
+        assert_eq!(&map[..], &snapshot[..]);
+
+        // Clipping preserves custom mapping attributes on unclipped fragments and ignores holes.
+        let mut custom_map = MemoryMap::new();
+        let custom = MemoryMapping::Mapped {
+            cache: MemoryCache::Normal,
+            writable: false,
+            executable: false,
+        };
+        let mut entry =
+            MemoryDescriptor::new_with_range(0x1000..0x4000, MemoryType::BootReclaimable);
+        entry.mapping = custom;
+        custom_map.push(entry).unwrap();
+        custom_map
+            .push(MemoryDescriptor::new_with_range(
+                0x6000..0x7000,
+                MemoryType::Mmio,
+            ))
+            .unwrap();
+        clip_memory_type(
+            &mut custom_map,
+            MemoryType::BootReclaimable,
+            MemoryDescriptor::new_with_range(0x2000..0x8000, MemoryType::Reserved),
+        )
+        .unwrap();
+        custom_map.sort_unstable_by_key(|d| d.physical_start);
+        let mut expected_left =
+            MemoryDescriptor::new_with_range(0x1000..0x2000, MemoryType::BootReclaimable);
+        expected_left.mapping = custom;
+        assert_eq!(
+            &custom_map[..],
+            &[
+                expected_left,
+                MemoryDescriptor::new_with_range(0x2000..0x4000, MemoryType::Reserved),
+                MemoryDescriptor::new_with_range(0x6000..0x7000, MemoryType::Mmio),
+            ]
+        );
     }
 }

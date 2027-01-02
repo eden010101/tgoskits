@@ -35,7 +35,7 @@ cfg_select! {
             }
         }
 
-        #[cfg(all(test, target_arch = "x86_64"))]
+        #[cfg(test)]
         pub(crate) fn has_pending_takeover() -> bool {
             PENDING.is_some()
         }
@@ -69,8 +69,18 @@ cfg_select! {
             map: &mut mem::MemoryMap,
             resources: &[ResourceSnapshot],
         ) -> TakeoverReport {
-            #[cfg(target_arch = "x86_64")]
-            crate::arch::warm::protect_low_ram(map);
+            let original = map.len();
+            for range in crate::arch::BOOT_RECLAIM_EXCLUSIONS {
+                mem::clip_memory_type(
+                    map,
+                    MemoryType::BootReclaimable,
+                    mem::MemoryDescriptor::new_with_range(range.clone(), MemoryType::Reserved),
+                )
+                .expect("no room to protect excluded boot memory");
+            }
+            if map.len() != original {
+                map.sort_unstable_by_key(|r| r.physical_start);
+            }
             release(map, resources)
         }
 
@@ -179,16 +189,16 @@ pub(crate) fn metadata() -> Option<ApplicationMetadata<'static>> {
     })
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "loongarch64")))]
 mod tests {
     use super::release_boot_memory;
     use crate::mem::{
         MemoryCache, MemoryDescriptor, MemoryMap, MemoryMapping,
-        MemoryType::{BootReclaimable, Free, Reserved},
+        MemoryType::{BootData, BootReclaimable, Free, Mmio, Reserved},
     };
 
     #[test]
-    fn takeover_preserves_low_ram() {
+    fn release_boot_memory_applies_arch_exclusions_and_restores_order() {
         let custom = MemoryMapping::Mapped {
             cache: MemoryCache::Normal,
             writable: false,
@@ -197,27 +207,54 @@ mod tests {
         let mut map = MemoryMap::new();
         let region = MemoryDescriptor::new_with_range;
         map.push(region(0..0x1000, BootReclaimable)).unwrap();
+        // Leave a hole (0x1000..0x10000), an MMIO window, and non-reclaimable data untouched.
+        map.push(region(0x10000..0x11000, Mmio)).unwrap();
+        map.push(region(0x20000..0x21000, BootData)).unwrap();
         let mut straddling = region(0x1ff000..0x201000, BootReclaimable);
         straddling.mapping = custom;
         map.push(straddling).unwrap();
         map.push(region(0x300000..0x302000, BootReclaimable))
             .unwrap();
 
-        let mut expected_clipped = region(0x200000..0x201000, BootReclaimable);
-        expected_clipped.mapping = custom;
-        let mut clipped = map.clone();
-        crate::arch::warm::protect_low_ram(&mut clipped);
-        assert_eq!(clipped[2], expected_clipped);
-
-        assert_eq!(release_boot_memory(&mut map, &[]).count, 2);
-        assert_eq!(
-            &map[..],
-            &[
-                region(0..0x1000, Reserved),
-                region(0x1ff000..0x200000, Reserved),
-                region(0x200000..0x201000, Free),
-                region(0x300000..0x302000, Free),
-            ]
+        let report = release_boot_memory(&mut map, &[]);
+        assert!(
+            map.windows(2)
+                .all(|pair| pair[0].physical_start < pair[1].physical_start),
+            "memory map must stay sorted by physical_start"
         );
+        if crate::arch::BOOT_RECLAIM_EXCLUSIONS.is_empty() {
+            assert_eq!(report.count, 3);
+            assert_eq!(
+                &map[..],
+                &[
+                    region(0..0x1000, Free),
+                    region(0x10000..0x11000, Mmio),
+                    region(0x20000..0x21000, BootData),
+                    region(0x1ff000..0x201000, Free),
+                    region(0x300000..0x302000, Free),
+                ]
+            );
+        } else {
+            assert_eq!(report.count, 2);
+            assert_eq!(
+                report.ranges[0].range,
+                crate::boot_resources::PhysicalRange::new(0x200000, 0x1000)
+            );
+            assert_eq!(
+                report.ranges[1].range,
+                crate::boot_resources::PhysicalRange::new(0x300000, 0x2000)
+            );
+            assert_eq!(
+                &map[..],
+                &[
+                    region(0..0x1000, Reserved),
+                    region(0x10000..0x11000, Mmio),
+                    region(0x20000..0x21000, BootData),
+                    region(0x1ff000..0x200000, Reserved),
+                    region(0x200000..0x201000, Free),
+                    region(0x300000..0x302000, Free),
+                ]
+            );
+        }
     }
 }

@@ -48,14 +48,7 @@ pub fn probe_layout<R: ImageReader>(
     probe_layout_for(reader, arch, RECORD_ABI)
 }
 
-/// Experimental local receiver contract. Not an upstream ABI assignment.
-/// Requires x86_64 post-EBS HandoffRecord v5 and a separate ACPI 2 RSDP.
-#[cfg(feature = "x86_64-elf")]
-pub fn probe_x86_acpi<R: ImageReader>(reader: &R) -> Result<Probe<'_, R>, ImageError<R::Error>> {
-    probe_layout_for(reader, Architecture::X86_64, 0x8000_0005)
-}
-
-fn probe_layout_for<R: ImageReader>(
+pub(super) fn probe_layout_for<R: ImageReader>(
     reader: &R,
     arch: Architecture,
     record_abi: u32,

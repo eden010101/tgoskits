@@ -28,6 +28,8 @@ use crate::{ArchTrait, DCacheOp, mem::PageTableInfo, power::CpuOnError};
 #[cfg(efi)]
 pub(crate) const SUPPORTS_UNCACHED_RAM: bool = true;
 
+pub(crate) const BOOT_RECLAIM_EXCLUSIONS: &[core::ops::Range<usize>] = &[LOW_RAM];
+
 /// x86_64 implementation of the boot architecture operations.
 pub struct Arch;
 
