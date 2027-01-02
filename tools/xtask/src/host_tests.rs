@@ -68,7 +68,7 @@ pub(super) fn boot_artifacts(root: &Path) -> anyhow::Result<()> {
     run(
         root,
         "someboot",
-        "boot-artifact-tests",
+        "boot-artifact-tests,x86_64-elf",
         &[],
         &[
             "--test",

@@ -3,7 +3,7 @@
 #[cfg(any(test, target_os = "none"))]
 mod q35;
 #[cfg(any(efi, test))]
-pub(super) mod receive;
+mod receive;
 #[cfg(test)]
 mod tests;
 
@@ -132,8 +132,15 @@ impl X86WarmHandoff {
     ///
     /// # Safety
     /// Quiesce other CPUs, DMA and producers. Disable interrupts and preemption.
-    /// Identity-map the unchanged record, firmware, executable target and ample
-    /// exclusive stack through takeover. The entry must accept the handoff ABI.
+    /// Verify the target image, entry and relocation write targets before entry.
+    /// Identity-map the unchanged record, immutable firmware tables, and
+    /// executable target through takeover. Keep the target BSS, relocation write
+    /// targets, all declared early `FREE` pages, and the ample exclusive
+    /// transition stack identity-mapped and writable through takeover. Every
+    /// `FREE` page declared in the record must be exclusively owned by the
+    /// receiver and contain no live sender stack, page tables or data. Abandon
+    /// all dependencies on the previous stack before transfer. The entry must
+    /// accept the handoff ABI.
     pub unsafe fn enter(self) -> ! {
         // SAFETY: the caller guarantees the target ABI, mappings and CPU state.
         unsafe {

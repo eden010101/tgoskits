@@ -91,8 +91,10 @@ impl BootCpuLayout {
 
     fn from_count(count: usize) -> Result<Self, PerCpuLayoutError> {
         let layout = layout_info(count)?.allocation_layout;
-        let minimum = Self::minimum_single_cpu().layout;
-        debug_assert!(layout.size() >= minimum.size() && layout.align() >= minimum.align());
+        debug_assert!({
+            let minimum = Self::minimum_single_cpu().layout;
+            layout.size() >= minimum.size() && layout.align() >= minimum.align()
+        });
         Ok(Self { layout, count })
     }
 }

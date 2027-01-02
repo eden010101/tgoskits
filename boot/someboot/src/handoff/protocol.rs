@@ -354,8 +354,10 @@ impl HandoffRecord {
         if self.display != FirmwareDisplay::default() {
             let range = PhysicalRange::new(self.display.base, self.display.length);
             if self.display.layout().is_none()
-                || !(receiver.contains_kind(range.start, range.len, memory_kind::RESERVED)
-                    || receiver.contains_kind(range.start, range.len, memory_kind::MMIO))
+                || !regions.iter().any(|r| {
+                    matches!(r.kind, memory_kind::RESERVED | memory_kind::MMIO)
+                        && r.range.contains(range)
+                })
             {
                 return Err(HandoffError::InvalidProtocol);
             }
@@ -390,6 +392,11 @@ impl HandoffRecord {
         if receiver.len + 2 * resources.len() > MAX_REGIONS {
             return Err(HandoffError::InvalidProtocol);
         }
+        debug_assert!(receiver.contains_kind(
+            self.image.start,
+            self.image.len,
+            memory_kind::BOOT_DATA
+        ));
         Ok((cmdline, Some(receiver)))
     }
 
@@ -508,6 +515,15 @@ mod tests {
         r.memory_map[1].kind = memory_kind::MMIO;
         r.validate().unwrap();
         r.display.stride = 124;
+        assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
+
+        // A scanout spanning two adjacent raw MMIO descriptors must still be rejected.
+        r.display.stride = 128;
+        r.display.length = 8192;
+        r.display.height = 64;
+        r.memory_map[1] = MemoryRegion::new(0x400000, 4096, memory_kind::MMIO);
+        r.memory_map[2] = MemoryRegion::new(0x401000, 4096, memory_kind::MMIO);
+        r.memory_map_len = 3;
         assert_eq!(r.validate(), Err(HandoffError::InvalidProtocol));
     }
 

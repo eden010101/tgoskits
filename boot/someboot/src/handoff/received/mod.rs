@@ -197,8 +197,9 @@ mod tests {
         MemoryType::{BootData, BootReclaimable, Free, Mmio, Reserved},
     };
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn release_boot_memory_applies_arch_exclusions_and_restores_order() {
+    fn release_boot_memory_preserves_x86_low_ram_and_restores_order() {
         let custom = MemoryMapping::Mapped {
             cache: MemoryCache::Normal,
             writable: false,
@@ -222,39 +223,52 @@ mod tests {
                 .all(|pair| pair[0].physical_start < pair[1].physical_start),
             "memory map must stay sorted by physical_start"
         );
-        if crate::arch::BOOT_RECLAIM_EXCLUSIONS.is_empty() {
-            assert_eq!(report.count, 3);
-            assert_eq!(
-                &map[..],
-                &[
-                    region(0..0x1000, Free),
-                    region(0x10000..0x11000, Mmio),
-                    region(0x20000..0x21000, BootData),
-                    region(0x1ff000..0x201000, Free),
-                    region(0x300000..0x302000, Free),
-                ]
-            );
-        } else {
-            assert_eq!(report.count, 2);
-            assert_eq!(
-                report.ranges[0].range,
-                crate::boot_resources::PhysicalRange::new(0x200000, 0x1000)
-            );
-            assert_eq!(
-                report.ranges[1].range,
-                crate::boot_resources::PhysicalRange::new(0x300000, 0x2000)
-            );
-            assert_eq!(
-                &map[..],
-                &[
-                    region(0..0x1000, Reserved),
-                    region(0x10000..0x11000, Mmio),
-                    region(0x20000..0x21000, BootData),
-                    region(0x1ff000..0x200000, Reserved),
-                    region(0x200000..0x201000, Free),
-                    region(0x300000..0x302000, Free),
-                ]
-            );
-        }
+        assert_eq!(report.count, 2);
+        assert_eq!(
+            report.ranges[0].range,
+            crate::boot_resources::PhysicalRange::new(0x200000, 0x1000)
+        );
+        assert_eq!(
+            report.ranges[1].range,
+            crate::boot_resources::PhysicalRange::new(0x300000, 0x2000)
+        );
+        assert_eq!(
+            &map[..],
+            &[
+                region(0..0x1000, Reserved),
+                region(0x10000..0x11000, Mmio),
+                region(0x20000..0x21000, BootData),
+                region(0x1ff000..0x200000, Reserved),
+                region(0x200000..0x201000, Free),
+                region(0x300000..0x302000, Free),
+            ]
+        );
+    }
+
+    #[cfg(target_arch = "loongarch64")]
+    #[test]
+    fn release_boot_memory_keeps_loongarch_unexcluded_reclaim() {
+        let mut map = MemoryMap::new();
+        let region = MemoryDescriptor::new_with_range;
+        map.push(region(0..0x1000, BootReclaimable)).unwrap();
+        map.push(region(0x10000..0x11000, Mmio)).unwrap();
+        map.push(region(0x20000..0x21000, BootData)).unwrap();
+        map.push(region(0x1ff000..0x201000, BootReclaimable))
+            .unwrap();
+        map.push(region(0x300000..0x302000, BootReclaimable))
+            .unwrap();
+
+        let report = release_boot_memory(&mut map, &[]);
+        assert_eq!(report.count, 3);
+        assert_eq!(
+            &map[..],
+            &[
+                region(0..0x1000, Free),
+                region(0x10000..0x11000, Mmio),
+                region(0x20000..0x21000, BootData),
+                region(0x1ff000..0x201000, Free),
+                region(0x300000..0x302000, Free),
+            ]
+        );
     }
 }

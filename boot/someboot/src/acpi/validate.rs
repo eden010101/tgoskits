@@ -92,7 +92,15 @@ pub(crate) unsafe fn validate_tables_with(
         let child = unsafe { read_sdt(entry, &allowed, &to_virt) }?;
         if child.signature == Signature::FADT {
             // SAFETY: `read_sdt` validated `[entry, entry + child.length())`.
-            unsafe { check_fadt(entry, child.length() as usize, &allowed, &to_virt) }?;
+            unsafe {
+                check_fadt(
+                    entry,
+                    child.length() as usize,
+                    strict_acpi2_xsdt,
+                    &allowed,
+                    &to_virt,
+                )
+            }?;
         }
     }
     Some(())
@@ -173,6 +181,7 @@ fn table_ptr<T>(
 unsafe fn check_fadt(
     address: usize,
     len: usize,
+    strict_acpi2_xsdt: bool,
     allowed: &impl Fn(usize, usize) -> bool,
     to_virt: &impl Fn(usize) -> *mut u8,
 ) -> Option<()> {
@@ -193,10 +202,15 @@ unsafe fn check_fadt(
     ] {
         let legacy = u32::from_le_bytes(bytes.get(legacy..legacy + 4)?.try_into().ok()?) as usize;
         // Match `acpi::sdt::fadt::Fadt::{dsdt_address,facs_address}`: 64-bit
-        // extended pointers are defined from FADT revision 2 onward and must
-        // fall inside the declared table length when revision >= 2.
+        // extended pointers are defined from FADT revision 2 onward. Warm boot
+        // rejects truncated rev >= 2 FADTs; cold console checks keep legacy
+        // 32-bit fallback when the declared length stops before the 64-bit fields.
         let extended = if revision >= 2 {
-            u64::from_le_bytes(bytes.get(extended..extended + 8)?.try_into().ok()?)
+            match bytes.get(extended..extended + 8) {
+                Some(raw) => u64::from_le_bytes(raw.try_into().ok()?),
+                None if !strict_acpi2_xsdt => 0,
+                None => return None,
+            }
         } else {
             0
         };
@@ -409,6 +423,66 @@ mod tests {
         );
         // Warm mode still rejects ACPI 1.0 RSDT.
         // SAFETY: synthetic low addresses map to live stack tables.
+        assert!(unsafe { validate_tables_with(RSDP_PA, true, |_, _| true, to_virt) }.is_none());
+    }
+
+    #[test]
+    fn cold_console_short_rev2_fadt_falls_back_to_legacy_while_warm_rejects() {
+        const RSDP_PA: usize = 0x1000;
+        const XSDT_PA: usize = 0x2000;
+        const FADT_PA: usize = 0x3000;
+        const LEGACY_DSDT: u32 = 0x4000;
+        const LEGACY_FACS: u32 = 0x5000;
+
+        let mut dsdt = [0u8; 48];
+        dsdt[..4].copy_from_slice(b"DSDT");
+        dsdt[4..8].copy_from_slice(&48u32.to_le_bytes());
+        dsdt[9] = checksum(&dsdt);
+
+        let mut facs = [0u8; 64];
+        facs[..4].copy_from_slice(b"FACS");
+        facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+
+        // Short revision-2 FADT (116 bytes) ends before 64-bit x_firmware_ctrl / x_dsdt_address.
+        let mut short_fadt = [0u8; 116];
+        init_test_fadt(&mut short_fadt, 2, LEGACY_DSDT, 0, LEGACY_FACS, 0);
+        let (mut rsdp, mut xsdt) = ([0u8; 36], [0u8; 44]);
+        init_test_rsdp_xsdt(&mut rsdp, &mut xsdt, XSDT_PA as u64, FADT_PA as u64);
+
+        let to_virt = |addr| match addr {
+            RSDP_PA => rsdp.as_ptr().cast_mut(),
+            XSDT_PA => xsdt.as_ptr().cast_mut(),
+            FADT_PA => short_fadt.as_ptr().cast_mut(),
+            a if a == LEGACY_DSDT as usize => dsdt.as_ptr().cast_mut(),
+            a if a == LEGACY_FACS as usize => facs.as_ptr().cast_mut(),
+            _ => core::ptr::null_mut(),
+        };
+
+        let outside = |uart: core::ops::Range<usize>| {
+            move |addr: usize, len: usize| {
+                addr.checked_add(len)
+                    .is_some_and(|end| !crate::mem::overlaps(&uart, &(addr..end)))
+            }
+        };
+
+        // Cold console validation falls back to legacy 32-bit DSDT/FACS pointers.
+        // SAFETY: synthetic low addresses map to live stack fixtures.
+        assert!(
+            unsafe { validate_tables_with(RSDP_PA, false, outside(0x9000..0xa000), to_virt) }
+                .is_some()
+        );
+        // SAFETY: synthetic low addresses map to live stack fixtures.
+        assert!(
+            unsafe { validate_tables_with(RSDP_PA, false, outside(0x4000..0x5000), to_virt) }
+                .is_none()
+        );
+        // SAFETY: synthetic low addresses map to live stack fixtures.
+        assert!(
+            unsafe { validate_tables_with(RSDP_PA, false, outside(0x5000..0x6000), to_virt) }
+                .is_none()
+        );
+        // Warm validation keeps rejecting truncated revision-2 FADTs.
+        // SAFETY: synthetic low addresses map to live stack fixtures.
         assert!(unsafe { validate_tables_with(RSDP_PA, true, |_, _| true, to_virt) }.is_none());
     }
 

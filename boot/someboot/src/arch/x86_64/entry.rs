@@ -19,12 +19,16 @@ pub extern "C" fn kernel_entry() -> ! {
 /// x86_64 warm-boot receiver reached from `x86_64_warm_entry`.
 ///
 /// # Safety
-/// A trusted loader verified relocation and identity mapping for one CPU with
-/// local interrupts masked and `RSP % 16 == 8`. RDI is a valid post-EBS v5
-/// `HandoffRecord` with no resources or display. RSI holds the ACPI 2 RSDP
-/// physical address. ACPI tables are RESERVED, readable and immutable.
-/// The record and writable stack are RESERVED or explicitly RECLAIMABLE
-/// until takeover. These ranges are disjoint from each other and the image.
+/// A trusted loader verified the target image, entry, relocation write targets
+/// and identity mapping for one CPU with local interrupts masked and
+/// `RSP % 16 == 8`. RDI is a valid post-EBS v5 `HandoffRecord` with no
+/// resources or display. RSI holds the ACPI 2 RSDP physical address. ACPI
+/// tables are RESERVED, readable and immutable. The record and writable stack
+/// are RESERVED or explicitly RECLAIMABLE until takeover, and disjoint from
+/// each other and the image. The target BSS, relocation write targets, and all
+/// early `FREE` pages declared in the record are identity-mapped writable;
+/// those `FREE` pages are exclusively owned by this receiver and hold no live
+/// sender stack, page tables or data.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn x86_64_warm_entry_rust(pointer: *const HandoffRecord, rsdp: usize) -> ! {
     ax_cpu::interrupt::disable_irqs();
